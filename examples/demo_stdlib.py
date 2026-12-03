@@ -13,8 +13,11 @@ with Docker Compose or uvicorn without installing anything extra:
 
 It seeds a three-station scenario, checks the hand-derived qualifying runs,
 proves that a rejected correction keeps the old data, and demonstrates version
-pinning for repeated checks with different parameters.  Exit code is non-zero
-if any assertion fails.
+pinning for repeated checks with different parameters.  It then exercises the
+single-station clock-calibration QC: submitting points, per-segment
+corrected-start/duration bounds, multi-threshold re-checks, a rejected
+infeasible batch, and the verdict flip caused by withdrawing a point.
+Exit code is non-zero if any assertion fails.
 """
 
 from __future__ import annotations
@@ -173,9 +176,114 @@ def main() -> int:
     })
     assert [r["total_ms"] for r in out["results"]] == [1803, 202]
 
+    # ------------------------------------------------------------------
+    # Clock-calibration QC (single station: ST-A, coverage [0,1000),[1200,2300))
+    # ------------------------------------------------------------------
+
+    # 9) QC submits two calibration points for ST-A:
+    #    local 0 -> UTC [1000000,1000004]; local 10000 -> UTC [1010000,1010004].
+    out = call(
+        "POST",
+        f"/api/v1/sessions/{SESSION}/stations/ST-A/clock-calibration/batches",
+        {"upsert": [
+            {"point_id": "P1", "local_ms": 0,
+             "utc_lo_ms": 1_000_000, "utc_hi_ms": 1_000_004},
+            {"point_id": "P2", "local_ms": 10_000,
+             "utc_lo_ms": 1_010_000, "utc_hi_ms": 1_010_004},
+        ]},
+    )
+    assert out["status"] == "calibrated" and out["active_point_count"] == 2
+    assert out["a_range"] == {"lo": 0.9996, "hi": 1.0004}
+    cal_version = out["data_version"]
+
+    # 10) Timing QC with limits start<=5ms, duration<=2ms: both segments usable.
+    out = call(
+        "GET",
+        f"/api/v1/sessions/{SESSION}/stations/ST-A/timing-qc"
+        "?max_start_width_ms=5&max_duration_width_ms=2",
+    )
+    assert out["status"] == "calibrated"
+    assert [s["usable"] for s in out["segments"]] == [[True], [True]]
+    assert out["segments"][1]["corrected_start_ms"]["width_ms"] == 4.0
+    assert abs(out["segments"][1]["duration_ms"]["width_ms"] - 0.88) < 1e-9
+
+    # 11) Re-check with several thresholds in ONE call (one committed read).
+    out = call(
+        "POST",
+        f"/api/v1/sessions/{SESSION}/stations/ST-A/timing-qc",
+        {"checks": [
+            {"max_start_width_ms": 5, "max_duration_width_ms": 2},
+            {"max_start_width_ms": 4, "max_duration_width_ms": 2},
+            {"max_start_width_ms": 3.9, "max_duration_width_ms": 2},
+        ]},
+    )
+    assert [s["usable"] for s in out["segments"]] == [
+        [True, True, False], [True, True, False],
+    ]
+
+    # 12) Infeasible batch (contradicts P1) -> HTTP 422, committed set kept.
+    out = call(
+        "POST",
+        f"/api/v1/sessions/{SESSION}/stations/ST-A/clock-calibration/batches",
+        {"upsert": [{"point_id": "PX", "local_ms": 10_000,
+                     "utc_lo_ms": 1_000_000, "utc_hi_ms": 1_000_001}]},
+        expect=422,
+    )
+    assert out["error"]["code"] == "CALIBRATION_INFEASIBLE"
+    out = call(
+        "GET",
+        f"/api/v1/sessions/{SESSION}/stations/ST-A/clock-calibration",
+    )
+    assert [p["point_id"] for p in out["points"]] == ["P1", "P2"]
+
+    # 13) Withdraw P2: the far segment's start uncertainty grows to 5.2 ms.
+    out = call(
+        "POST",
+        f"/api/v1/sessions/{SESSION}/stations/ST-A/clock-calibration/batches",
+        {"withdraw": ["P2"]},
+    )
+    assert out["applied"] == {"upserted": 0, "withdrawn": 1}
+
+    # 14) Same QC limits: segment [1200,2300) now FAILS (5.2 ms > 5 ms).
+    out = call(
+        "GET",
+        f"/api/v1/sessions/{SESSION}/stations/ST-A/timing-qc"
+        "?max_start_width_ms=5&max_duration_width_ms=2",
+    )
+    seg0, seg1 = out["segments"]
+    assert seg0["usable"] == [True]
+    assert seg1["usable"] == [False]
+    assert abs(seg1["corrected_start_ms"]["width_ms"] - 5.2) < 1e-9
+
+    # 15) Pin the pre-withdrawal version: old verdicts are reproducible.
+    out = call(
+        "GET",
+        f"/api/v1/sessions/{SESSION}/stations/ST-A/timing-qc"
+        f"?max_start_width_ms=5&max_duration_width_ms=2&version={cal_version}",
+    )
+    assert out["pinned"] is True
+    assert [s["usable"] for s in out["segments"]] == [[True], [True]]
+
+    # 16) Withdraw the last point: station becomes uncalibrated.
+    call(
+        "POST",
+        f"/api/v1/sessions/{SESSION}/stations/ST-A/clock-calibration/batches",
+        {"withdraw": ["P1"]},
+    )
+    out = call(
+        "GET",
+        f"/api/v1/sessions/{SESSION}/stations/ST-A/timing-qc"
+        "?max_start_width_ms=5&max_duration_width_ms=2",
+    )
+    assert out["status"] == "uncalibrated"
+    assert all(s["corrected_start_ms"] is None for s in out["segments"])
+    assert all(s["usable"] == [False] for s in out["segments"])
+
     print(f"\n✅ ALL {CHECKS} HTTP CHECKS PASSED for session {SESSION}")
     print("   Qualifying runs (D=200ms, K=2, v3): "
           "[0,800] [900,1000] [1200,2100] (closed start ranges), total 1803 ms")
+    print("   Timing QC: both ST-A segments usable with P1+P2; after withdrawing "
+          "P2 the [1200,2300) segment fails (start width 5.2 ms > 5 ms limit)")
     return 0
 
 

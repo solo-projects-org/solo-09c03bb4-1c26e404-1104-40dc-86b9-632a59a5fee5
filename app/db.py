@@ -60,7 +60,10 @@ CREATE TABLE IF NOT EXISTS coverage (
 CREATE INDEX IF NOT EXISTS idx_coverage_session
     ON coverage (session_id, station_id);
 
--- One row per committed full-station correction (monotonic session version).
+-- One row per committed change (monotonic session version).  ``kind`` is
+-- 'exposures' for a full-station exposure correction and 'calibration' for
+-- a clock-calibration batch; the counts describe the touched station's
+-- state right after the commit.
 CREATE TABLE IF NOT EXISTS data_versions (
     session_id               TEXT NOT NULL,
     version                  INTEGER NOT NULL,
@@ -68,6 +71,8 @@ CREATE TABLE IF NOT EXISTS data_versions (
     committed_at_ms          INTEGER NOT NULL,
     exposure_count           INTEGER NOT NULL,
     coverage_segment_count   INTEGER NOT NULL,
+    kind                     TEXT NOT NULL DEFAULT 'exposures',
+    calibration_point_count  INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session_id, version)
 );
 
@@ -83,7 +88,50 @@ CREATE TABLE IF NOT EXISTS coverage_snapshot (
 );
 CREATE INDEX IF NOT EXISTS idx_snapshot_lookup
     ON coverage_snapshot (session_id, version);
+
+-- Effective clock-calibration points per (session, station).  A point says:
+-- at local reading local_ms the true UTC instant is inside the CLOSED
+-- interval [utc_lo_ms, utc_hi_ms].  Committed sets are always feasible
+-- under UTC = a*local + b with |a-1| <= 500 ppm (infeasible batches are
+-- rejected wholesale and never reach this table).
+CREATE TABLE IF NOT EXISTS calibration_points (
+    session_id    TEXT NOT NULL,
+    station_id    TEXT NOT NULL,
+    point_id      TEXT NOT NULL,
+    local_ms      INTEGER NOT NULL,
+    utc_lo_ms     INTEGER NOT NULL,
+    utc_hi_ms     INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (session_id, station_id, point_id)
+);
+CREATE INDEX IF NOT EXISTS idx_calibration_lookup
+    ON calibration_points (session_id, station_id);
+
+-- Frozen full-session calibration set at each version, so a pinned timing-QC
+-- query reads coverage and calibration from the SAME committed state.
+CREATE TABLE IF NOT EXISTS calibration_snapshot (
+    session_id  TEXT NOT NULL,
+    version     INTEGER NOT NULL,
+    station_id  TEXT NOT NULL,
+    point_id    TEXT NOT NULL,
+    local_ms    INTEGER NOT NULL,
+    utc_lo_ms   INTEGER NOT NULL,
+    utc_hi_ms   INTEGER NOT NULL,
+    PRIMARY KEY (session_id, version, station_id, point_id)
+);
+CREATE INDEX IF NOT EXISTS idx_calibration_snapshot_lookup
+    ON calibration_snapshot (session_id, version);
 """
+
+# Idempotent column additions for databases created by older versions.
+_MIGRATIONS = (
+    ("data_versions", "kind", "kind TEXT NOT NULL DEFAULT 'exposures'"),
+    (
+        "data_versions",
+        "calibration_point_count",
+        "calibration_point_count INTEGER NOT NULL DEFAULT 0",
+    ),
+)
 
 
 def resolve_db_path(db_path: str | os.PathLike[str] | None = None) -> str:
@@ -122,5 +170,12 @@ def init_db(db_path: str | os.PathLike[str] | None = None) -> None:
     conn = connect(path)
     try:
         conn.executescript(SCHEMA)
+        for table, column, ddl in _MIGRATIONS:
+            existing = {
+                row["name"]
+                for row in conn.execute(f"PRAGMA table_info({table})")
+            }
+            if column not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
     finally:
         conn.close()

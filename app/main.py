@@ -27,9 +27,15 @@ from .schemas import (
     AnalysisWithSession,
     BatchAnalysisOut,
     BatchAnalysisRequest,
+    CalibrationBatchBody,
+    CalibrationBatchOut,
+    CalibrationListOut,
     CorrectionBody,
     CorrectionOut,
     ReportBody,
+    TimingCheckIn,
+    TimingQcOut,
+    TimingQcRequest,
 )
 
 ID_PATTERN = r"^[^\s/]+$"
@@ -69,6 +75,17 @@ def create_app(db_path: str | None = None) -> FastAPI:
             content={"error": {"code": "NOT_FOUND", "message": str(exc)}},
         )
 
+    @app.exception_handler(service.CalibrationInfeasibleError)
+    async def calibration_infeasible_handler(
+        _request: Request, exc: service.CalibrationInfeasibleError
+    ):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {"code": "CALIBRATION_INFEASIBLE", "message": str(exc)}
+            },
+        )
+
     @app.get("/healthz", tags=["meta"])
     def healthz(request: Request) -> dict[str, Any]:
         conn = connect(request.app.state.db_path)
@@ -92,6 +109,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 "GET  /api/v1/sessions/{session_id}/stations/{station_id}/exposures",
                 "GET  /api/v1/sessions/{session_id}/stations/{station_id}/coverage",
                 "GET  /api/v1/sessions/{session_id}/versions",
+                "POST /api/v1/sessions/{session_id}/stations/{station_id}/clock-calibration/batches",
+                "GET  /api/v1/sessions/{session_id}/stations/{station_id}/clock-calibration",
+                "GET  /api/v1/sessions/{session_id}/stations/{station_id}/timing-qc",
+                "POST /api/v1/sessions/{session_id}/stations/{station_id}/timing-qc",
                 "GET  /api/v1/sessions/{session_id}/opportunities",
                 "POST /api/v1/sessions/{session_id}/opportunities",
                 "POST /api/v1/sessions/{session_id}/analyses/batch",
@@ -223,6 +244,95 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if not versions:
             raise service.NotFoundError(f"session {session_id!r} does not exist")
         return {"session_id": session_id, "versions": versions}
+
+    # ------------------------------------------------------------------
+    # Clock calibration (single-station timing QC)
+    # ------------------------------------------------------------------
+
+    @app.post(
+        "/api/v1/sessions/{session_id}/stations/{station_id}/clock-calibration/batches",
+        response_model=CalibrationBatchOut,
+        tags=["clock-calibration"],
+        summary="按批次补报/更正/撤回校时点（整批原子生效，不可行则整批退回）",
+    )
+    def post_calibration_batch(
+        session_id: str = Path(..., min_length=1, max_length=128, pattern=ID_PATTERN),
+        station_id: str = Path(..., min_length=1, max_length=128, pattern=ID_PATTERN),
+        body: CalibrationBatchBody = ...,
+        conn=Depends(get_conn),
+    ) -> dict[str, Any]:
+        return service.apply_calibration_batch(
+            conn, session_id, station_id, body.upsert, body.withdraw
+        )
+
+    @app.get(
+        "/api/v1/sessions/{session_id}/stations/{station_id}/clock-calibration",
+        response_model=CalibrationListOut,
+        tags=["clock-calibration"],
+        summary="回读本站当前生效的校时点（核对用）",
+    )
+    def get_clock_calibration(
+        session_id: str = Path(..., min_length=1, max_length=128, pattern=ID_PATTERN),
+        station_id: str = Path(..., min_length=1, max_length=128, pattern=ID_PATTERN),
+        conn=Depends(get_conn),
+    ) -> dict[str, Any]:
+        return {
+            "session_id": session_id,
+            "station_id": station_id,
+            "points": service.list_calibration_points(conn, session_id, station_id),
+        }
+
+    def _check_from_query(
+        max_start_width_ms: float, max_duration_width_ms: float
+    ) -> TimingCheckIn:
+        try:
+            return TimingCheckIn(
+                max_start_width_ms=max_start_width_ms,
+                max_duration_width_ms=max_duration_width_ms,
+            )
+        except Exception as exc:  # pydantic ValidationError
+            from fastapi import HTTPException
+
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get(
+        "/api/v1/sessions/{session_id}/stations/{station_id}/timing-qc",
+        response_model=TimingQcOut,
+        tags=["clock-calibration"],
+        summary="单站计时质控：逐段给出校正起点/时长上下界并按门槛判定（GET 单组门槛）",
+    )
+    def get_timing_qc(
+        session_id: str = Path(..., min_length=1, max_length=128, pattern=ID_PATTERN),
+        station_id: str = Path(..., min_length=1, max_length=128, pattern=ID_PATTERN),
+        max_start_width_ms: float = Query(
+            ..., ge=0, allow_inf_nan=False,
+            description="校正起点区间宽度上限（毫秒，可小数）",
+        ),
+        max_duration_width_ms: float = Query(
+            ..., ge=0, allow_inf_nan=False,
+            description="时长区间宽度上限（毫秒，可小数）",
+        ),
+        version: int | None = Query(default=None, ge=1, description="固定到某个已提交版本"),
+        conn=Depends(get_conn),
+    ) -> dict[str, Any]:
+        check = _check_from_query(max_start_width_ms, max_duration_width_ms)
+        return service.timing_qc(conn, session_id, station_id, [check], version)
+
+    @app.post(
+        "/api/v1/sessions/{session_id}/stations/{station_id}/timing-qc",
+        response_model=TimingQcOut,
+        tags=["clock-calibration"],
+        summary="单站计时质控：一次读取、多组门槛复查（换门槛不重读校时点/曝光明细）",
+    )
+    def post_timing_qc(
+        session_id: str = Path(..., min_length=1, max_length=128, pattern=ID_PATTERN),
+        station_id: str = Path(..., min_length=1, max_length=128, pattern=ID_PATTERN),
+        body: TimingQcRequest = ...,
+        conn=Depends(get_conn),
+    ) -> dict[str, Any]:
+        return service.timing_qc(
+            conn, session_id, station_id, body.checks, body.version
+        )
 
     # ------------------------------------------------------------------
     # Analysis

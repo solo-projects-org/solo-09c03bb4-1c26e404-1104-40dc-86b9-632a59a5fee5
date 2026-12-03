@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field, model_validator
 
 
@@ -180,3 +182,157 @@ class SessionSummaryOut(BaseModel):
 class SessionDetailOut(SessionSummaryOut):
     stations: list[StationSummaryOut]
     versions: list[VersionRecordOut]
+
+
+# ---------------------------------------------------------------------------
+# Clock calibration (single-station timing QC)
+# ---------------------------------------------------------------------------
+
+POINT_ID_PATTERN = r"^[^\s]+$"
+
+
+class CalibrationPointIn(BaseModel):
+    """One clock-calibration point.
+
+    At the station-local reading ``local_ms`` the true UTC instant lies in
+    the CLOSED interval ``[utc_lo_ms, utc_hi_ms]`` (integer ms).
+    """
+
+    point_id: str = Field(
+        ..., min_length=1, max_length=128, pattern=POINT_ID_PATTERN,
+        description="QC-assigned point identifier (unique within the station).",
+    )
+    local_ms: int = Field(..., description="Station-local clock reading, integer ms.")
+    utc_lo_ms: int = Field(..., description="Reference UTC lower bound, integer ms (inclusive).")
+    utc_hi_ms: int = Field(..., description="Reference UTC upper bound, integer ms (inclusive).")
+
+    @model_validator(mode="after")
+    def _validate_interval(self) -> "CalibrationPointIn":
+        if self.utc_lo_ms > self.utc_hi_ms:
+            raise ValueError("'utc_lo_ms' must be <= 'utc_hi_ms'")
+        return self
+
+
+class CalibrationBatchBody(BaseModel):
+    """One atomic QC batch: upsert (add/correct) and/or withdraw points.
+
+    The batch is validated against the station's CURRENT effective set: the
+    resulting set must admit at least one parameter pair (a, b) with
+    |a - 1| <= 500 ppm satisfying every point, otherwise the WHOLE batch is
+    rejected and the committed set is left untouched.
+    """
+
+    upsert: list[CalibrationPointIn] = Field(
+        default_factory=list, max_length=1000,
+        description="Points to add or correct (matched by point_id).",
+    )
+    withdraw: list[str] = Field(
+        default_factory=list, max_length=1000,
+        description="Point identifiers to withdraw.",
+    )
+
+    @model_validator(mode="after")
+    def _validate_batch(self) -> "CalibrationBatchBody":
+        if not self.upsert and not self.withdraw:
+            raise ValueError("batch must contain at least one upsert or withdraw operation")
+        upsert_ids = [p.point_id for p in self.upsert]
+        if len(set(upsert_ids)) != len(upsert_ids):
+            raise ValueError("duplicate point_id inside 'upsert'")
+        if len(set(self.withdraw)) != len(self.withdraw):
+            raise ValueError("duplicate point_id inside 'withdraw'")
+        overlap = set(upsert_ids) & set(self.withdraw)
+        if overlap:
+            raise ValueError(
+                f"point_id(s) present in both 'upsert' and 'withdraw': {sorted(overlap)}"
+            )
+        for pid in self.withdraw:
+            if not pid or len(pid) > 128 or any(ch.isspace() for ch in pid):
+                raise ValueError(f"invalid point_id in 'withdraw': {pid!r}")
+        return self
+
+
+class TimingCheckIn(BaseModel):
+    """Caller-supplied acceptance limits (upper bounds on interval widths)."""
+
+    max_start_width_ms: float = Field(
+        ..., ge=0, allow_inf_nan=False,
+        description="Max allowed width of the corrected-start interval, ms.",
+    )
+    max_duration_width_ms: float = Field(
+        ..., ge=0, allow_inf_nan=False,
+        description="Max allowed width of the duration interval, ms.",
+    )
+
+
+class TimingQcRequest(BaseModel):
+    """Timing-QC query: evaluate one or more threshold pairs from ONE read."""
+
+    checks: list[TimingCheckIn] = Field(..., min_length=1, max_length=50)
+    version: int | None = Field(default=None, ge=1, description="Pin a committed data version.")
+
+
+class CalibrationPointOut(BaseModel):
+    point_id: str
+    local_ms: int
+    utc_lo_ms: int
+    utc_hi_ms: int
+
+
+class ARangeOut(BaseModel):
+    lo: float
+    hi: float
+
+
+class CalibrationBatchAppliedOut(BaseModel):
+    upserted: int
+    withdrawn: int
+
+
+class CalibrationBatchOut(BaseModel):
+    session_id: str
+    station_id: str
+    data_version: int
+    applied: CalibrationBatchAppliedOut
+    active_point_count: int
+    status: Literal["calibrated", "uncalibrated"]
+    drift_ppm: int
+    a_range: ARangeOut | None
+    points: list[CalibrationPointOut]
+
+
+class CalibrationListOut(BaseModel):
+    session_id: str
+    station_id: str
+    points: list[CalibrationPointOut]
+
+
+class BoundOut(BaseModel):
+    lo: float
+    hi: float
+    width_ms: float
+
+
+class TimingSegmentOut(BaseModel):
+    seg_index: int
+    local_start_ms: int
+    local_end_ms: int
+    local_length_ms: int
+    corrected_start_ms: BoundOut | None
+    duration_ms: BoundOut | None
+    usable: list[bool] = Field(
+        ..., description="One verdict per requested check, aligned with 'checks'."
+    )
+
+
+class TimingQcOut(BaseModel):
+    session_id: str
+    station_id: str
+    head_version: int
+    served_version: int
+    pinned: bool
+    status: Literal["calibrated", "uncalibrated"]
+    drift_ppm: int
+    calibration_point_count: int
+    a_range: ARangeOut | None
+    checks: list[TimingCheckIn]
+    segments: list[TimingSegmentOut]

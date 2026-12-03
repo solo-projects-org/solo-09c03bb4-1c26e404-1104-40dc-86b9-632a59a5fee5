@@ -7,7 +7,9 @@
 #      Optional: BASE_URL=http://127.0.0.1:8000 bash examples/try_requests.sh
 #
 # The script seeds one fixed demo session DEMO-S01 and walks through reporting,
-# merging, analysis, a rejected correction, a valid correction and version pin.
+# merging, analysis, a rejected correction, a valid correction and version pin,
+# then the clock-calibration QC flow: submitting points, timing-QC verdicts,
+# a rejected infeasible batch, and the verdict flip after withdrawing a point.
 # It only prints responses; for assertion-based self-check run:
 #   python3 examples/demo_stdlib.py
 
@@ -105,5 +107,56 @@ curl -sS -X POST "${BASE_URL}/api/v1/sessions/${SID}/analyses/batch" \
 echo; echo "== 13) Session detail and version ledger =="
 curl -sS "${BASE_URL}/api/v1/sessions/${SID}" | python3 -m json.tool
 curl -sS "${BASE_URL}/api/v1/sessions/${SID}/versions" | python3 -m json.tool
+
+echo; echo "== 14) QC submits clock-calibration points for ST-A =="
+echo "     P1: local 0 -> UTC [1000000,1000004];  P2: local 10000 -> UTC [1010000,1010004]"
+CAL_VERSION=$(curl -sS -X POST "${BASE_URL}/api/v1/sessions/${SID}/stations/ST-A/clock-calibration/batches" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "upsert": [
+      {"point_id": "P1", "local_ms": 0,     "utc_lo_ms": 1000000, "utc_hi_ms": 1000004},
+      {"point_id": "P2", "local_ms": 10000, "utc_lo_ms": 1010000, "utc_hi_ms": 1010004}
+    ]
+  }' | tee /tmp/skywatch-cal.json | python3 -c 'import sys, json; print(json.load(sys.stdin)["data_version"])')
+cat /tmp/skywatch-cal.json | python3 -m json.tool
+echo "     committed at data_version=${CAL_VERSION}"
+
+echo; echo "== 15) Timing QC (limits: start width <= 5 ms, duration width <= 2 ms) =="
+echo "     expected: both ST-A segments usable (start widths 4.0 ms)"
+curl -sS "${BASE_URL}/api/v1/sessions/${SID}/stations/ST-A/timing-qc?max_start_width_ms=5&max_duration_width_ms=2" | python3 -m json.tool
+
+echo; echo "== 16) Multi-threshold re-check in ONE call (no re-read of points/exposures) =="
+curl -sS -X POST "${BASE_URL}/api/v1/sessions/${SID}/stations/ST-A/timing-qc" \
+  -H 'Content-Type: application/json' \
+  -d '{"checks": [
+        {"max_start_width_ms": 5,   "max_duration_width_ms": 2},
+        {"max_start_width_ms": 4,   "max_duration_width_ms": 2},
+        {"max_start_width_ms": 3.9, "max_duration_width_ms": 2}
+      ]}' | python3 -m json.tool
+
+echo; echo "== 17) Infeasible batch (PX contradicts P1) -> HTTP 422, committed set kept =="
+curl -sS -o /tmp/skywatch-infeasible.json -w 'HTTP %{http_code}\n' \
+  -X POST "${BASE_URL}/api/v1/sessions/${SID}/stations/ST-A/clock-calibration/batches" \
+  -H 'Content-Type: application/json' \
+  -d '{"upsert": [{"point_id": "PX", "local_ms": 10000, "utc_lo_ms": 1000000, "utc_hi_ms": 1000001}]}'
+cat /tmp/skywatch-infeasible.json; echo
+echo "     read-back: still exactly P1 and P2"
+curl -sS "${BASE_URL}/api/v1/sessions/${SID}/stations/ST-A/clock-calibration" | python3 -m json.tool
+
+echo; echo "== 18) Withdraw P2 -> far segment [1200,2300) flips to NOT usable =="
+curl -sS -X POST "${BASE_URL}/api/v1/sessions/${SID}/stations/ST-A/clock-calibration/batches" \
+  -H 'Content-Type: application/json' \
+  -d '{"withdraw": ["P2"]}' | python3 -m json.tool
+echo "     same QC limits as step 15: start width of [1200,2300) is now 5.2 ms > 5 ms"
+curl -sS "${BASE_URL}/api/v1/sessions/${SID}/stations/ST-A/timing-qc?max_start_width_ms=5&max_duration_width_ms=2" | python3 -m json.tool
+
+echo; echo "== 19) Pin pre-withdrawal version ${CAL_VERSION}: old verdicts reproducible =="
+curl -sS "${BASE_URL}/api/v1/sessions/${SID}/stations/ST-A/timing-qc?max_start_width_ms=5&max_duration_width_ms=2&version=${CAL_VERSION}" | python3 -m json.tool
+
+echo; echo "== 20) Withdraw the last point -> station marked uncalibrated =="
+curl -sS -X POST "${BASE_URL}/api/v1/sessions/${SID}/stations/ST-A/clock-calibration/batches" \
+  -H 'Content-Type: application/json' \
+  -d '{"withdraw": ["P1"]}' | python3 -m json.tool
+curl -sS "${BASE_URL}/api/v1/sessions/${SID}/stations/ST-A/timing-qc?max_start_width_ms=5&max_duration_width_ms=2" | python3 -m json.tool
 
 echo; echo "All requests done."
